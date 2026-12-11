@@ -1,5 +1,9 @@
 import os
 import json
+import time
+import logging
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
 
 from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel, Field
@@ -22,6 +26,49 @@ app = FastAPI(
     version="1.0.0",
     description="Servicio de evaluación de transacciones mediante SageMaker."
 )
+
+logger = logging.getLogger(__name__)
+
+def registrar_metrica(evaluacion_id, latencia_ms, codigo_http):
+    try:
+        with obtener_conexion() as conexion:
+            with conexion.cursor() as cursor:
+                cursor.execute("""
+                    INSERT INTO metricas_prediccion (
+                        evaluacion_id,
+                        latencia_ms,
+                        codigo_http
+                    )
+                    VALUES (%s, %s, %s)
+                """, (
+                    evaluacion_id,
+                    latencia_ms,
+                    codigo_http
+                ))
+    except Exception:
+        logger.exception("No fue posible registrar la metrica.")
+
+@app.middleware("http")
+async def medir_predicciones(request: Request, call_next):
+    if request.method != "POST" or request.url.path != "/api/predict":
+        return await call_next(request)
+
+    inicio = time.perf_counter()
+    codigo_http = 500
+
+    try:
+        respuesta = await call_next(request)
+        codigo_http = respuesta.status_code
+        return respuesta
+    finally:
+        latencia_ms = (time.perf_counter() - inicio) * 1000
+
+        await run_in_threadpool(
+            registrar_metrica,
+            getattr(request.state, "evaluacion_id", None),
+            latencia_ms,
+            codigo_http
+        )
 
 def validar_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key")
@@ -61,11 +108,9 @@ class Transaccion(BaseModel):
     comercio_id: str | None = None
     tarjeta_enmascarada: str | None = None
 
-
 @app.on_event("startup")
 def iniciar_servicio():
     inicializar_base_datos()
-
 
 @app.get("/health")
 def health():
@@ -75,9 +120,8 @@ def health():
         "endpoint_sagemaker": VERSION_ENDPOINT
     }
 
-
 @app.post("/api/predict", dependencies=[Depends(validar_api_key)])
-def predict(transaccion: Transaccion):
+def predict(transaccion: Transaccion, request: Request):
     try:
         datos_modelo = transaccion.model_dump(
             include={
@@ -157,6 +201,8 @@ def predict(transaccion: Transaccion):
                             """,
                             (evaluacion_id,)
                         )
+
+            request.state.evaluacion_id = evaluacion_id
 
             return {
                 "evaluacion_id": evaluacion_id,
@@ -313,6 +359,8 @@ def predict(transaccion: Transaccion):
                             (evaluacion_id,)
                         )
 
+        request.state.evaluacion_id = evaluacion_id
+
         return {
             "evaluacion_id": evaluacion_id,
             "prediccion": prediccion,
@@ -434,8 +482,6 @@ def listar_evaluaciones():
             detail="No fue posible consultar las evaluaciones."
         )
 
-
-
 @app.get("/api/health")
 def health_detallado():
     import time
@@ -527,7 +573,6 @@ def health_detallado():
         "nota": "El estado del worker no verifica directamente la API NVIDIA."
     }
 
-
 @app.get("/api/revision", dependencies=[Depends(validar_api_key)])
 def listar_revision():
     try:
@@ -569,8 +614,6 @@ def listar_revision():
             status_code=500,
             detail="No fue posible consultar la cola de revision."
         )
-
-
 
 @app.get("/api/dashboard", dependencies=[Depends(validar_api_key)])
 def obtener_dashboard():
@@ -639,6 +682,150 @@ def obtener_dashboard():
             detail="No fue posible obtener las estadisticas."
         )
 
+@app.get("/api/metricas", dependencies=[Depends(validar_api_key)])
+def obtener_metricas():
+    try:
+        with obtener_conexion() as conexion:
+            with conexion.cursor() as cursor:
+
+                cursor.execute("""
+                    SELECT
+                        COUNT(*),
+                        COUNT(*) FILTER (
+                            WHERE codigo_http >= 400
+                        ),
+                        PERCENTILE_CONT(0.50)
+                            WITHIN GROUP (ORDER BY latencia_ms)
+                            FILTER (WHERE codigo_http BETWEEN 200 AND 299),
+                        PERCENTILE_CONT(0.95)
+                            WITHIN GROUP (ORDER BY latencia_ms)
+                            FILTER (WHERE codigo_http BETWEEN 200 AND 299),
+                        PERCENTILE_CONT(0.99)
+                            WITHIN GROUP (ORDER BY latencia_ms)
+                            FILTER (WHERE codigo_http BETWEEN 200 AND 299)
+                    FROM metricas_prediccion
+                    WHERE fecha_registro >= NOW() - INTERVAL '24 hours'
+                """)
+
+                solicitudes, errores, p50, p95, p99 = cursor.fetchone()
+
+                cursor.execute("""
+                    SELECT
+                        horas.hora,
+                        COUNT(e.id)
+                    FROM generate_series(
+                        NOW() - INTERVAL '24 hours',
+                        NOW() - INTERVAL '1 hour',
+                        INTERVAL '1 hour'
+                    ) AS horas(hora)
+                    LEFT JOIN evaluaciones e
+                        ON e.fecha_evaluacion >= horas.hora
+                        AND e.fecha_evaluacion <
+                            horas.hora + INTERVAL '1 hour'
+                    GROUP BY horas.hora
+                    ORDER BY horas.hora
+                """)
+
+                predicciones_por_hora = [
+                    {
+                        "hora": fila[0].isoformat(),
+                        "cantidad": fila[1]
+                    }
+                    for fila in cursor.fetchall()
+                ]
+
+                cursor.execute("""
+                    SELECT
+                        COUNT(*),
+                        COUNT(*) FILTER (
+                            WHERE estado_llm = 'degradado'
+                        ),
+                        COUNT(*) FILTER (
+                            WHERE origen_decision = 'lista_negra'
+                        )
+                    FROM evaluaciones
+                    WHERE fecha_evaluacion >= NOW() - INTERVAL '24 hours'
+                """)
+
+                total, degradadas, lista_negra = cursor.fetchone()
+
+                cursor.execute("""
+                    SELECT version_modelo
+                    FROM evaluaciones
+                    WHERE estado_modelo = 'sagemaker'
+                    ORDER BY fecha_evaluacion DESC
+                    LIMIT 1
+                """)
+
+                fila_modelo = cursor.fetchone()
+
+        disponibilidad = health_detallado()
+        dashboard = obtener_dashboard()
+
+        return {
+            "periodo_horas": 24,
+
+            "uso": {
+                "total_solicitudes": solicitudes,
+                "total_evaluaciones": total,
+                "predicciones_por_hora": predicciones_por_hora
+            },
+
+            "disponibilidad": disponibilidad,
+
+            "latencia": {
+                "p50_ms": round(p50, 2) if p50 is not None else None,
+                "p95_ms": round(p95, 2) if p95 is not None else None,
+                "p99_ms": round(p99, 2) if p99 is not None else None,
+                "objetivo_p99_ms": 100,
+                "cumple_objetivo": p99 < 100 if p99 is not None else None
+            },
+
+            "errores": {
+                "total_errores": errores,
+                "tasa_errores": round(
+                    errores * 100 / solicitudes, 2
+                ) if solicitudes else 0,
+
+                "total_degradadas": degradadas,
+                "tasa_modo_degradado": round(
+                    degradadas * 100 / total, 2
+                ) if total else 0,
+
+                "total_lista_negra": lista_negra,
+                "tasa_lista_negra": round(
+                    lista_negra * 100 / total, 2
+                ) if total else 0
+            },
+
+            "modelo": {
+                "endpoint": VERSION_ENDPOINT,
+                "version": fila_modelo[0] if fila_modelo else None,
+                "fecha_entrenamiento": os.getenv(
+                    "KIPU_MODEL_TRAINING_DATE"
+                )
+            },
+
+            "fraude": {
+                "distribucion_decisiones": dashboard["decisiones"],
+                "tasa_bloqueo": dashboard["tasa_bloqueo_global"],
+                "cola_revision": (
+                    dashboard["decisiones"]["revisar"]
+                    + dashboard["decisiones"]["bloquear"]
+                )
+            }
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Error al consultar las metricas.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No fue posible obtener las metricas."
+        )
 
 @app.get("/")
 def inicio():

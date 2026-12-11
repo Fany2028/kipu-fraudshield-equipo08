@@ -65,3 +65,20 @@ def inicializar_base_datos():
                 ALTER TABLE evaluaciones
                 ADD COLUMN IF NOT EXISTS monto NUMERIC(18,2)
             """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS metricas_prediccion (
+                    id BIGSERIAL PRIMARY KEY,
+                    evaluacion_id BIGINT REFERENCES evaluaciones(id),
+                    fecha_registro TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    latencia_ms DOUBLE PRECISION NOT NULL,
+                    codigo_http INTEGER NOT NULL,
+                    CHECK (latencia_ms >= 0),
+                    CHECK (codigo_http BETWEEN 100 AND 599)
+                );
+            """)
+
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_metricas_fecha
+                ON metricas_prediccion (fecha_registro);
+            """)
