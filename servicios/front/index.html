@@ -645,6 +645,72 @@
             </table>
         </div>
     </section>
+    <section class="panel history" id="metricas">
+        <div class="history-head">
+            <div>
+                <h3>Métricas y observabilidad</h3>
+                <p>Monitoreo operativo de Kipu FraudShield.</p>
+            </div>
+
+            <button class="secondary"
+                    id="metricas-actualizar"
+                    type="button">
+                Actualizar métricas
+            </button>
+        </div>
+
+        <div id="metricas-message" class="loading">
+            Ingresa tu clave de API para consultar las métricas.
+        </div>
+
+        <div class="dash-stats" id="metricas-stats"></div>
+
+        <div class="dash-columns">
+
+            <div>
+                <h4>Disponibilidad de servicios</h4>
+
+                <div class="table-wrap">
+                    <table class="dash-table">
+                        <thead>
+                            <tr>
+                                <th>Servicio</th>
+                                <th>Estado</th>
+                            </tr>
+                        </thead>
+                        <tbody id="metricas-servicios"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div>
+                <h4>Información del modelo</h4>
+
+                <div class="table-wrap">
+                    <table class="dash-table">
+                        <tbody id="metricas-modelo"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div>
+                <h4>Predicciones por hora - Últimas 24 horas</h4>
+
+                <div class="table-wrap">
+                    <table class="dash-table">
+                        <thead>
+                            <tr>
+                                <th>Hora</th>
+                                <th>Cantidad</th>
+                                <th>Actividad</th>
+                            </tr>
+                        </thead>
+                        <tbody id="metricas-horas"></tbody>
+                    </table>
+                </div>
+            </div>
+
+        </div>
+    </section>
 </main>
 
 <footer>Kipu FraudShield · Proyecto académico · Sistema de apoyo a la detección de fraude</footer>
@@ -1128,6 +1194,182 @@ crearCelda(fila, String(item.version_modelo ?? "—"));
     cargarHistorial();
     cargarDashboard();
     setInterval(comprobarServicio, 30000);
+
+async function cargarMetricas() {
+    const clave = document.getElementById("api-key").value.trim();
+    const mensaje = document.getElementById("metricas-message");
+    const boton = document.getElementById("metricas-actualizar");
+
+    const tarjetas = document.getElementById("metricas-stats");
+    const servicios = document.getElementById("metricas-servicios");
+    const modelo = document.getElementById("metricas-modelo");
+    const horas = document.getElementById("metricas-horas");
+
+    tarjetas.replaceChildren();
+    servicios.replaceChildren();
+    modelo.replaceChildren();
+    horas.replaceChildren();
+
+    if (!clave) {
+        mensaje.textContent = "Ingresa tu clave de API.";
+        return;
+    }
+
+    boton.disabled = true;
+    mensaje.textContent = "Consultando métricas...";
+
+    try {
+        const respuesta = await fetch("/api/metricas", {
+            headers: {
+                "X-API-Key": clave
+            },
+            cache: "no-store"
+        });
+
+        if (respuesta.status === 401) {
+            throw new Error("Clave de API inválida.");
+        }
+
+        if (!respuesta.ok) {
+            throw new Error("Error HTTP " + respuesta.status);
+        }
+
+        const datos = await respuesta.json();
+
+        const ms = valor =>
+            valor == null ? "Sin datos" : valor + " ms";
+
+        const porcentaje = (valor, total) =>
+            total > 0 ? valor + "%" : "Sin datos";
+
+        const indicadores = [
+            ["Solicitudes (24 h)", datos.uso.total_solicitudes],
+            ["Evaluaciones (24 h)", datos.uso.total_evaluaciones],
+            ["Latencia p50", ms(datos.latencia.p50_ms)],
+            ["Latencia p95", ms(datos.latencia.p95_ms)],
+            ["Latencia p99", ms(datos.latencia.p99_ms)],
+            ["Objetivo p99", "< 100 ms"],
+            ["Objetivo en backend",
+                datos.latencia.cumple_objetivo == null
+                    ? "Sin datos"
+                    : datos.latencia.cumple_objetivo
+                        ? "Cumple"
+                        : "No cumple"
+            ],
+            ["Errores (24 h)", datos.errores.total_errores],
+            ["Tasa de errores", porcentaje(
+                datos.errores.tasa_errores,
+                datos.uso.total_solicitudes
+            )],
+            ["Modo degradado", porcentaje(
+                datos.errores.tasa_modo_degradado,
+                datos.uso.total_evaluaciones
+            )],
+            ["Lista negra", porcentaje(
+                datos.errores.tasa_lista_negra,
+                datos.uso.total_evaluaciones
+            )],
+            ["Aprobadas (histórico)",
+                datos.fraude.distribucion_decisiones.aprobar],
+            ["Revisar (histórico)",
+                datos.fraude.distribucion_decisiones.revisar],
+            ["Bloqueadas (histórico)",
+                datos.fraude.distribucion_decisiones.bloquear],
+            ["Tasa de bloqueo global",
+                datos.fraude.tasa_bloqueo + "%"],
+            ["Evaluaciones para revisión o bloqueo",
+                datos.fraude.cola_revision]
+        ];
+
+        indicadores.forEach(([nombre, valor]) => {
+            const tarjeta = document.createElement("div");
+            tarjeta.className = "dash-card";
+
+            const etiqueta = document.createElement("span");
+            etiqueta.textContent = nombre;
+
+            const resultado = document.createElement("strong");
+            resultado.textContent = String(valor ?? "Sin datos");
+
+            tarjeta.append(etiqueta, resultado);
+            tarjetas.appendChild(tarjeta);
+        });
+
+        Object.entries(datos.disponibilidad.servicios)
+            .forEach(([nombre, estado]) => {
+                const fila = document.createElement("tr");
+
+                crearCelda(fila, nombre);
+                crearCelda(fila, estado.replaceAll("_", " "));
+
+                servicios.appendChild(fila);
+            });
+
+        const informacionModelo = [
+            ["Endpoint", datos.modelo.endpoint],
+            ["Versión", datos.modelo.version],
+            ["Fecha de entrenamiento",
+                datos.modelo.fecha_entrenamiento]
+        ];
+
+        informacionModelo.forEach(([nombre, valor]) => {
+            const fila = document.createElement("tr");
+
+            crearCelda(fila, nombre);
+            crearCelda(fila, valor ?? "No registrado");
+
+            modelo.appendChild(fila);
+        });
+
+        const registros = datos.uso.predicciones_por_hora;
+
+        const maximo = Math.max(
+            1,
+            ...registros.map(item => item.cantidad)
+        );
+
+        registros.forEach(item => {
+            const fila = document.createElement("tr");
+
+            const fecha = new Date(item.hora);
+
+            crearCelda(fila, fecha.toLocaleString("es-CL"));
+            crearCelda(fila, String(item.cantidad));
+
+            const celda = crearCelda(fila, "");
+
+            const barra = document.createElement("progress");
+            barra.max = maximo;
+            barra.value = item.cantidad;
+            barra.setAttribute("aria-label", "Predicciones por hora");
+
+            celda.appendChild(barra);
+            horas.appendChild(fila);
+        });
+
+        mensaje.textContent =
+            "Métricas actualizadas: " +
+            new Date().toLocaleString("es-CL") +
+            ". Latencias medidas en el backend. " +
+            datos.disponibilidad.nota;
+
+    } catch (error) {
+        mensaje.textContent =
+            "No fue posible cargar las métricas: " + error.message;
+
+    } finally {
+        boton.disabled = false;
+    }
+}
+
+document.getElementById("metricas-actualizar")
+    .addEventListener("click", cargarMetricas);
+
+document.getElementById("api-key")
+    .addEventListener("change", cargarMetricas);
+
+cargarMetricas();
+
 </script>
 </body>
 </html>
