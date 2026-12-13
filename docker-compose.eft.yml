@@ -1,0 +1,9 @@
+services:
+  dominio:
+    image: ghcr.io/fany2028/kipu-fraudshield-dominio:${KIPU_IMAGE_TAG:-eft}
+
+  front:
+    image: ghcr.io/fany2028/kipu-fraudshield-front:${KIPU_IMAGE_TAG:-eft}
+
+  worker_llm:
+    image: ghcr.io/fany2028/kipu-fraudshield-worker-llm:${KIPU_IMAGE_TAG:-eft}

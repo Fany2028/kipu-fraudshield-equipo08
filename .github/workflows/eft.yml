@@ -1,0 +1,169 @@
+name: CI-CD Kipu FraudShield EFT
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+  pull_request:
+    branches:
+      - dev
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Pruebas automatizadas EFT
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r servicios/worker_llm/requirements.txt
+
+      - name: Ejecutar pruebas automatizadas
+        run: python -m pytest -v
+
+  build-and-push:
+    name: Construir y publicar imagenes EFT
+    needs: tests
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      matrix:
+        include:
+          - image: dominio
+            context: .
+            dockerfile: servicios/dominio/Dockerfile
+
+          - image: front
+            context: ./servicios/front
+            dockerfile: ./servicios/front/Dockerfile
+
+          - image: worker-llm
+            context: .
+            dockerfile: servicios/worker_llm/Dockerfile
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Obtener propietario
+        id: vars
+        run: |
+          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+
+      - name: Iniciar sesion en GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construir y publicar imagen
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ghcr.io/${{ steps.vars.outputs.owner }}/kipu-fraudshield-${{ matrix.image }}:eft
+            ghcr.io/${{ steps.vars.outputs.owner }}/kipu-fraudshield-${{ matrix.image }}:${{ github.sha }}
+
+  deploy:
+    name: Desplegar EFT en AWS EC2
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+
+    concurrency:
+      group: kipu-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Verificar autenticacion AWS
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+        run: aws sts get-caller-identity
+
+      - name: Ejecutar despliegue mediante SSM
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          jq -n --arg sha "$GITHUB_SHA" '{
+            commands: [
+              "set -eu",
+              "cd /home/ubuntu/kipu-fraudshield-equipo08",
+              "test -z \"$(sudo -u ubuntu -H git status --porcelain --untracked-files=no)\"",
+              "sudo -u ubuntu -H env GIT_TERMINAL_PROMPT=0 git fetch origin refs/heads/main:refs/remotes/origin/main",
+              ("test \"$(sudo -u ubuntu -H git rev-parse origin/main)\" = " + $sha),
+              ("sudo -u ubuntu -H git checkout --detach " + $sha),
+              ("bash scripts/deploy-eft.sh " + $sha)
+            ],
+            executionTimeout: ["900"]
+          }' > deploy-parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --parameters file://deploy-parameters.json \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "Comando SSM: $COMMAND_ID"
+
+          for attempt in $(seq 1 180); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null) || STATUS=Pending
+
+            echo "Estado: $STATUS"
+
+            case "$STATUS" in
+              Success) exit 0 ;;
+              Pending|InProgress|Delayed|Cancelling) sleep 5 ;;
+              *) exit 1 ;;
+            esac
+          done
+
+          exit 1
+
+      - name: Verificar API publica EFT
+        env:
+          PUBLIC_API_URL: ${{ vars.PUBLIC_API_URL }}
+        run: |
+          curl -fsS --retry 5 "$PUBLIC_API_URL/health"
+          curl -fsS "$PUBLIC_API_URL/openapi.json" \
+            | jq -e '.paths | has("/api/metricas")'
