@@ -40,6 +40,7 @@ services:
       DATABASE_URL: postgresql://kipu_user:${POSTGRES_PASSWORD}@postgres:5432/kipu_fraudshield
       AWS_DEFAULT_REGION: us-east-1
       KIPU_SAGEMAKER_ENDPOINT: kipu-fraudshield-ep3-endpoint-v3
+      KIPU_MODEL_TRAINING_DATE: ${KIPU_MODEL_TRAINING_DATE:-}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
