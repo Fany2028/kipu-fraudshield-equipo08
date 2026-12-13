@@ -7,7 +7,7 @@ def generar_resumen(decision: str, razones: list[str]) -> str:
     cliente = OpenAI(
         base_url="https://integrate.api.nvidia.com/v1",
         api_key=os.environ["NVIDIA_API_KEY"],
-        timeout=8.0,
+        timeout=30.0,
         max_retries=0
     )
 
@@ -35,7 +35,12 @@ def generar_resumen(decision: str, razones: list[str]) -> str:
             }
         ],
         temperature=0.2,
-        max_tokens=160
+        max_tokens=256,
+        extra_body={
+            "chat_template_kwargs": {
+                "enable_thinking": False
+            }
+        } if os.environ["NVIDIA_MODEL"] == "nvidia/nemotron-3.5-lightning-30b-a3b" else None
     )
 
     texto = respuesta.choices[0].message.content
